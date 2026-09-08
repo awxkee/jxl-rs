@@ -6,7 +6,7 @@
 use jxl_simd::{F32SimdVec, SimdMask, simd_function};
 
 use crate::features::epf::SigmaSource;
-use crate::render::stages::epf::common::{get_sigma, prepare_sad_mul_storage};
+use crate::render::stages::epf::common::{SigmaRow, get_sigma, prepare_sad_mul_storage};
 use crate::render::{Channels, ChannelsMut, ErasedLocalState, RenderPipelineInOutStage};
 use crate::util::sync::{Arc, RwLock};
 use crate::{BLOCK_DIM, MIN_SIGMA};
@@ -47,6 +47,24 @@ impl Epf0Stage {
     }
 }
 
+// One allocation holds five rows of six undirected point-difference fields.
+// Advancing changes the ring origin and overwrites only the new bottom row.
+#[derive(Default)]
+struct Epf0TileCache {
+    data: Vec<f32>,
+    first_row: usize,
+    last_position: Option<(usize, usize)>,
+    last_width: usize,
+}
+
+// Each horizontal tile retains its own vertical history.
+#[derive(Default)]
+struct Epf0Cache {
+    tiles: Vec<Epf0TileCache>,
+    last_position: Option<(usize, usize)>,
+    last_width: usize,
+}
+
 simd_function!(
     epf0_process_row_chunk_dispatch,
     d: D,
@@ -56,6 +74,8 @@ simd_function!(
     xsize: usize,
     input_rows: &Channels<f32>,
     output_rows: &mut ChannelsMut<f32>,
+    cache: &mut Epf0TileCache,
+    previous_row: bool,
 ) {
     let (xpos, ypos) = pos;
     assert_eq!(input_rows.len(), 3);
@@ -69,6 +89,23 @@ simd_function!(
 
     const { assert!(D::F32Vec::LEN <= 16) };
 
+    if xsize == 0 { return; }
+    let pixels = xsize.div_ceil(D::F32Vec::LEN) * D::F32Vec::LEN;
+    let all_disabled = match row_sigma {
+        SigmaRow::Constant(sigma) => sigma < MIN_SIGMA,
+        SigmaRow::Variable(row) => row[xpos / BLOCK_DIM..=(xpos + pixels - 1) / BLOCK_DIM]
+            .iter().all(|&sigma| sigma < MIN_SIGMA),
+    };
+    if all_disabled {
+        // No differences are produced for this tile. A later active row must
+        // refill its history before reusing any cached values.
+        cache.last_position = None;
+        out_x[..pixels].copy_from_slice(&input_x[3][3..3 + pixels]);
+        out_y[..pixels].copy_from_slice(&input_y[3][3..3 + pixels]);
+        out_b[..pixels].copy_from_slice(&input_b[3][3..3 + pixels]);
+        return;
+    }
+
     let sm = stage.sigma_scale * 1.65;
     let bsm = sm * stage.border_sad_mul;
     let sad_mul_storage = prepare_sad_mul_storage(xpos, ypos, sm, bsm);
@@ -80,6 +117,76 @@ simd_function!(
     let one = D::F32Vec::splat(d, 1.0);
     let zero = D::F32Vec::splat(d, 0.0);
     let min_sigma = D::F32Vec::splat(d, MIN_SIGMA);
+
+
+    let consecutive = previous_row
+        && cache.last_position == ypos.checked_sub(1).map(|y| (xpos, y))
+        && cache.last_width == xsize
+        && cache.data.len() == (pixels + 4) * 30;
+    cache.last_position = Some(pos);
+    cache.last_width = xsize;
+    let stride = pixels + 4;
+    if consecutive {
+        cache.first_row = (cache.first_row + 1) % 5;
+    } else {
+        cache.first_row = 0;
+        cache.data.resize(stride * 30, 0.0);
+    }
+    // Combining channels before the five-point sum enables spatial reuse.
+    // This deliberately changes floating-point rounding from channel-first SADs.
+    // Retain five point-distance rows and compute one new row per consecutive call.
+    for row in (if consecutive { 4 } else { 0 })..5 {
+        macro_rules! point_distances {
+            ($id:literal, $dy:literal, $dx:literal, $base:literal, $extra:literal) => {{
+                let center_row = row;
+                let other_row = (center_row as isize + $dy) as usize;
+                let offset = (((cache.first_row + row) % 5) * 6 + $id) * stride;
+                let target = &mut cache.data[offset..offset + stride];
+                let mut compute = |k: usize| {
+                    let center = k + $base;
+                    let other = (center as isize + $dx) as usize;
+                    // SAFETY: each direction's base and halo keep both input
+                    // ranges within the SIMD-padded width plus the six border
+                    // pixels. Rows stay in 0..7, and cache rows have pixels+4
+                    // elements. The final overlapping vector ends at len.
+                    unsafe {
+                        let dx = (D::F32Vec::load(d, input_x[center_row].get_unchecked(center..))
+                            - D::F32Vec::load(d, input_x[other_row].get_unchecked(other..))).abs();
+                        let dy = (D::F32Vec::load(d, input_y[center_row].get_unchecked(center..))
+                            - D::F32Vec::load(d, input_y[other_row].get_unchecked(other..))).abs();
+                        let db = (D::F32Vec::load(d, input_b[center_row].get_unchecked(center..))
+                            - D::F32Vec::load(d, input_b[other_row].get_unchecked(other..))).abs();
+                        let distance = scale_b.mul_add(db, scale_y.mul_add(dy, dx * scale_x));
+                        distance.store(target.get_unchecked_mut(k..));
+                    }
+                };
+                let len = pixels + $extra;
+                for k in (0..=(len - D::F32Vec::LEN)).step_by(D::F32Vec::LEN) { compute(k); }
+                if !len.is_multiple_of(D::F32Vec::LEN) { compute(len - D::F32Vec::LEN); }
+            }};
+        }
+        // (field, dy, dx, first input column, horizontal halo size).
+        // Opposite directions read these fields at the other endpoint.
+        point_distances!(0, 0, 1, 1, 3);
+        point_distances!(1, 0, 2, 0, 4);
+        point_distances!(2, 1, -1, 2, 3);
+        point_distances!(3, 1, 0, 2, 2);
+        point_distances!(4, 1, 1, 1, 3);
+        point_distances!(5, 2, 0, 2, 2);
+    }
+    // Resolve the ring outside the pixel loop.
+    let cache_rows: [&[f32]; 5] = std::array::from_fn(|row| {
+        &cache.data[((cache.first_row + row) % 5) * 6 * stride..]
+    });
+    macro_rules! cached_sad {
+        ($id:literal, $row:literal, $off:literal, $x:expr) => {{
+            D::F32Vec::load(d, cache_rows[$row - 1].get_unchecked($id * stride + $x + $off..))
+            + D::F32Vec::load(d, cache_rows[$row].get_unchecked($id * stride + $x + $off - 1..))
+            + D::F32Vec::load(d, cache_rows[$row].get_unchecked($id * stride + $x + $off..))
+            + D::F32Vec::load(d, cache_rows[$row].get_unchecked($id * stride + $x + $off + 1..))
+            + D::F32Vec::load(d, cache_rows[$row + 1].get_unchecked($id * stride + $x + $off..))
+        }};
+    }
 
     for x in (0..xsize).step_by(D::F32Vec::LEN) {
         let sigma = get_sigma(d, x + xpos, row_sigma);
@@ -116,78 +223,10 @@ simd_function!(
 
             // --- Group 1: Vertical neighbors (0, 2, 9, 11) ---
             {
-                let mut sad0 = zero;
-                let mut sad2 = zero;
-                let mut sad9 = zero;
-                let mut sad11 = zero;
-
-                macro_rules! compute_sads_grp1 {
-                    ($input_c:expr, $p_cc:expr, $scale:expr) => {
-                        let p32 = D::F32Vec::load(d, $input_c[2].get_unchecked(3 + x..));
-                        let p34 = D::F32Vec::load(d, $input_c[4].get_unchecked(3 + x..));
-                        let p33 = $p_cc;
-
-                        let d32_34 = (p32 - p34).abs();
-                        let d32_33 = (p32 - p33).abs();
-                        let d33_34 = (p33 - p34).abs();
-
-                        {
-                            let p30 = D::F32Vec::load(d, $input_c[0].get_unchecked(3 + x..));
-                            let p21 = D::F32Vec::load(d, $input_c[1].get_unchecked(2 + x..));
-                            let p23 = D::F32Vec::load(d, $input_c[3].get_unchecked(2 + x..));
-                            let p31 = D::F32Vec::load(d, $input_c[1].get_unchecked(3 + x..));
-                            let p41 = D::F32Vec::load(d, $input_c[1].get_unchecked(4 + x..));
-                            let p43 = D::F32Vec::load(d, $input_c[3].get_unchecked(4 + x..));
-                            let d32_30 = (p32 - p30).abs();
-                            let d23_21 = (p23 - p21).abs();
-                            let d33_31 = (p33 - p31).abs();
-                            let d43_41 = (p43 - p41).abs();
-                            sad0 = $scale.mul_add(d32_30 + d23_21 + d33_31 + d43_41 + d32_34, sad0);
-                        }
-
-                        {
-                            let p31 = D::F32Vec::load(d, $input_c[1].get_unchecked(3 + x..));
-                            let p23 = D::F32Vec::load(d, $input_c[3].get_unchecked(2 + x..));
-                            let p22 = D::F32Vec::load(d, $input_c[2].get_unchecked(2 + x..));
-                            let p43 = D::F32Vec::load(d, $input_c[3].get_unchecked(4 + x..));
-                            let p42 = D::F32Vec::load(d, $input_c[2].get_unchecked(4 + x..));
-                            let d32_31 = (p32 - p31).abs();
-                            let d23_22 = (p23 - p22).abs();
-                            let d43_42 = (p43 - p42).abs();
-                            sad2 = $scale.mul_add(d32_31 + d23_22 + d32_33 + d43_42 + d33_34, sad2);
-                        }
-
-                        {
-                            let p23 = D::F32Vec::load(d, $input_c[3].get_unchecked(2 + x..));
-                            let p24 = D::F32Vec::load(d, $input_c[4].get_unchecked(2 + x..));
-                            let p43 = D::F32Vec::load(d, $input_c[3].get_unchecked(4 + x..));
-                            let p44 = D::F32Vec::load(d, $input_c[4].get_unchecked(4 + x..));
-                            let p35 = D::F32Vec::load(d, $input_c[5].get_unchecked(3 + x..));
-                            let d23_24 = (p23 - p24).abs();
-                            let d43_44 = (p43 - p44).abs();
-                            let d34_35 = (p34 - p35).abs();
-                            sad9 = $scale.mul_add(d32_33 + d23_24 + d33_34 + d43_44 + d34_35, sad9);
-                        }
-
-                        {
-                            let p23 = D::F32Vec::load(d, $input_c[3].get_unchecked(2 + x..));
-                            let p25 = D::F32Vec::load(d, $input_c[5].get_unchecked(2 + x..));
-                            let p35 = D::F32Vec::load(d, $input_c[5].get_unchecked(3 + x..));
-                            let p43 = D::F32Vec::load(d, $input_c[3].get_unchecked(4 + x..));
-                            let p45 = D::F32Vec::load(d, $input_c[5].get_unchecked(4 + x..));
-                            let p36 = D::F32Vec::load(d, $input_c[6].get_unchecked(3 + x..));
-                            let d23_25 = (p23 - p25).abs();
-                            let d33_35 = (p33 - p35).abs();
-                            let d43_45 = (p43 - p45).abs();
-                            let d34_36 = (p34 - p36).abs();
-                            sad11 = $scale.mul_add(d32_34 + d23_25 + d33_35 + d43_45 + d34_36, sad11);
-                        }
-                    };
-                }
-
-                compute_sads_grp1!(input_x, x_cc, scale_x);
-                compute_sads_grp1!(input_y, y_cc, scale_y);
-                compute_sads_grp1!(input_b, b_cc, scale_b);
+                let sad0 = cached_sad!(5, 1, 1, x);
+                let sad2 = cached_sad!(3, 2, 1, x);
+                let sad9 = cached_sad!(3, 3, 1, x);
+                let sad11 = cached_sad!(5, 3, 1, x);
 
                 let w0 = sad0.mul_add(inv_sigma, one).max(zero);
                 let w2 = sad2.mul_add(inv_sigma, one).max(zero);
@@ -215,78 +254,10 @@ simd_function!(
 
             // --- Group 2: Horizontal neighbors (4, 5, 6, 7) ---
             {
-                let mut sad4 = zero;
-                let mut sad5 = zero;
-                let mut sad6 = zero;
-                let mut sad7 = zero;
-
-                macro_rules! compute_sads_grp2 {
-                    ($input_c:expr, $p_cc:expr, $scale:expr) => {
-                        let p23 = D::F32Vec::load(d, $input_c[3].get_unchecked(2 + x..));
-                        let p43 = D::F32Vec::load(d, $input_c[3].get_unchecked(4 + x..));
-                        let p33 = $p_cc;
-
-                        let d23_43 = (p23 - p43).abs();
-                        let d23_33 = (p23 - p33).abs();
-                        let d33_43 = (p33 - p43).abs();
-
-                        {
-                            let p32 = D::F32Vec::load(d, $input_c[2].get_unchecked(3 + x..));
-                            let p12 = D::F32Vec::load(d, $input_c[2].get_unchecked(1 + x..));
-                            let p03 = D::F32Vec::load(d, $input_c[3].get_unchecked(x..));
-                            let p13 = D::F32Vec::load(d, $input_c[3].get_unchecked(1 + x..));
-                            let p34 = D::F32Vec::load(d, $input_c[4].get_unchecked(3 + x..));
-                            let p14 = D::F32Vec::load(d, $input_c[4].get_unchecked(1 + x..));
-                            let d32_12 = (p32 - p12).abs();
-                            let d23_03 = (p23 - p03).abs();
-                            let d33_13 = (p33 - p13).abs();
-                            let d34_14 = (p34 - p14).abs();
-                            sad4 = $scale.mul_add(d32_12 + d23_03 + d33_13 + d23_43 + d34_14, sad4);
-                        }
-
-                        {
-                            let p32 = D::F32Vec::load(d, $input_c[2].get_unchecked(3 + x..));
-                            let p22 = D::F32Vec::load(d, $input_c[2].get_unchecked(2 + x..));
-                            let p13 = D::F32Vec::load(d, $input_c[3].get_unchecked(1 + x..));
-                            let p34 = D::F32Vec::load(d, $input_c[4].get_unchecked(3 + x..));
-                            let p24 = D::F32Vec::load(d, $input_c[4].get_unchecked(2 + x..));
-                            let d32_22 = (p32 - p22).abs();
-                            let d23_13 = (p23 - p13).abs();
-                            let d34_24 = (p34 - p24).abs();
-                            sad5 = $scale.mul_add(d32_22 + d23_13 + d23_33 + d33_43 + d34_24, sad5);
-                        }
-
-                        {
-                            let p32 = D::F32Vec::load(d, $input_c[2].get_unchecked(3 + x..));
-                            let p42 = D::F32Vec::load(d, $input_c[2].get_unchecked(4 + x..));
-                            let p53 = D::F32Vec::load(d, $input_c[3].get_unchecked(5 + x..));
-                            let p34 = D::F32Vec::load(d, $input_c[4].get_unchecked(3 + x..));
-                            let p44 = D::F32Vec::load(d, $input_c[4].get_unchecked(4 + x..));
-                            let d32_42 = (p32 - p42).abs();
-                            let d43_53 = (p43 - p53).abs();
-                            let d34_44 = (p34 - p44).abs();
-                            sad6 = $scale.mul_add(d32_42 + d23_33 + d33_43 + d43_53 + d34_44, sad6);
-                        }
-
-                        {
-                            let p32 = D::F32Vec::load(d, $input_c[2].get_unchecked(3 + x..));
-                            let p52 = D::F32Vec::load(d, $input_c[2].get_unchecked(5 + x..));
-                            let p53 = D::F32Vec::load(d, $input_c[3].get_unchecked(5 + x..));
-                            let p63 = D::F32Vec::load(d, $input_c[3].get_unchecked(6 + x..));
-                            let p34 = D::F32Vec::load(d, $input_c[4].get_unchecked(3 + x..));
-                            let p54 = D::F32Vec::load(d, $input_c[4].get_unchecked(5 + x..));
-                            let d32_52 = (p32 - p52).abs();
-                            let d33_53 = (p33 - p53).abs();
-                            let d43_63 = (p43 - p63).abs();
-                            let d34_54 = (p34 - p54).abs();
-                            sad7 = $scale.mul_add(d32_52 + d23_43 + d33_53 + d43_63 + d34_54, sad7);
-                        }
-                    };
-                }
-
-                compute_sads_grp2!(input_x, x_cc, scale_x);
-                compute_sads_grp2!(input_y, y_cc, scale_y);
-                compute_sads_grp2!(input_b, b_cc, scale_b);
+                let sad4 = cached_sad!(1, 3, 1, x);
+                let sad5 = cached_sad!(0, 3, 1, x);
+                let sad6 = cached_sad!(0, 3, 2, x);
+                let sad7 = cached_sad!(1, 3, 3, x);
 
                 let w4 = sad4.mul_add(inv_sigma, one).max(zero);
                 let w5 = sad5.mul_add(inv_sigma, one).max(zero);
@@ -314,69 +285,10 @@ simd_function!(
 
             // --- Group 3: Diagonal neighbors (1, 3, 8, 10) ---
             {
-                let mut sad1 = zero;
-                let mut sad3 = zero;
-                let mut sad8 = zero;
-                let mut sad10 = zero;
-
-                macro_rules! compute_sads_grp3 {
-                    ($input_c:expr, $p_cc:expr, $scale:expr) => {
-                        let p32 = D::F32Vec::load(d, $input_c[2].get_unchecked(3 + x..));
-                        let p43 = D::F32Vec::load(d, $input_c[3].get_unchecked(4 + x..));
-                        let p23 = D::F32Vec::load(d, $input_c[3].get_unchecked(2 + x..));
-                        let p34 = D::F32Vec::load(d, $input_c[4].get_unchecked(3 + x..));
-                        let p33 = $p_cc;
-
-                        let d32_43 = (p32 - p43).abs();
-                        let d23_34 = (p23 - p34).abs();
-                        let d32_23 = (p32 - p23).abs();
-                        let d43_34 = (p43 - p34).abs();
-
-                        {
-                            let p21 = D::F32Vec::load(d, $input_c[1].get_unchecked(2 + x..));
-                            let p12 = D::F32Vec::load(d, $input_c[2].get_unchecked(1 + x..));
-                            let p22 = D::F32Vec::load(d, $input_c[2].get_unchecked(2 + x..));
-                            let d32_21 = (p32 - p21).abs();
-                            let d23_12 = (p23 - p12).abs();
-                            let d33_22 = (p33 - p22).abs();
-                            sad1 = $scale.mul_add(d32_21 + d23_12 + d33_22 + d32_43 + d23_34, sad1);
-                        }
-
-                        {
-                            let p41 = D::F32Vec::load(d, $input_c[1].get_unchecked(4 + x..));
-                            let p42 = D::F32Vec::load(d, $input_c[2].get_unchecked(4 + x..));
-                            let p52 = D::F32Vec::load(d, $input_c[2].get_unchecked(5 + x..));
-                            let d32_41 = (p32 - p41).abs();
-                            let d33_42 = (p33 - p42).abs();
-                            let d43_52 = (p43 - p52).abs();
-                            sad3 = $scale.mul_add(d32_41 + d32_23 + d33_42 + d43_52 + d43_34, sad3);
-                        }
-
-                        {
-                            let p14 = D::F32Vec::load(d, $input_c[4].get_unchecked(1 + x..));
-                            let p24 = D::F32Vec::load(d, $input_c[4].get_unchecked(2 + x..));
-                            let p25 = D::F32Vec::load(d, $input_c[5].get_unchecked(2 + x..));
-                            let d23_14 = (p23 - p14).abs();
-                            let d33_24 = (p33 - p24).abs();
-                            let d34_25 = (p34 - p25).abs();
-                            sad8 = $scale.mul_add(d32_23 + d23_14 + d33_24 + d43_34 + d34_25, sad8);
-                        }
-
-                        {
-                            let p44 = D::F32Vec::load(d, $input_c[4].get_unchecked(4 + x..));
-                            let p54 = D::F32Vec::load(d, $input_c[4].get_unchecked(5 + x..));
-                            let p45 = D::F32Vec::load(d, $input_c[5].get_unchecked(4 + x..));
-                            let d33_44 = (p33 - p44).abs();
-                            let d43_54 = (p43 - p54).abs();
-                            let d34_45 = (p34 - p45).abs();
-                            sad10 = $scale.mul_add(d32_43 + d23_34 + d33_44 + d43_54 + d34_45, sad10);
-                        }
-                    };
-                }
-
-                compute_sads_grp3!(input_x, x_cc, scale_x);
-                compute_sads_grp3!(input_y, y_cc, scale_y);
-                compute_sads_grp3!(input_b, b_cc, scale_b);
+                let sad1 = cached_sad!(4, 2, 1, x);
+                let sad3 = cached_sad!(2, 2, 2, x);
+                let sad8 = cached_sad!(2, 3, 1, x);
+                let sad10 = cached_sad!(4, 3, 2, x);
 
                 let w1 = sad1.mul_add(inv_sigma, one).max(zero);
                 let w3 = sad3.mul_add(inv_sigma, one).max(zero);
@@ -419,6 +331,10 @@ impl RenderPipelineInOutStage for Epf0Stage {
     const SHIFT: (u8, u8) = (0, 0);
     const BORDER: (u8, u8) = (3, 3);
 
+    fn init_local_state(&self) -> crate::error::Result<Option<Box<ErasedLocalState>>> {
+        Ok(Some(Box::new(Epf0Cache::default())))
+    }
+
     fn uses_channel(&self, c: usize) -> bool {
         c < 3
     }
@@ -429,9 +345,71 @@ impl RenderPipelineInOutStage for Epf0Stage {
         xsize: usize,
         input_rows: &Channels<f32>,
         output_rows: &mut ChannelsMut<f32>,
-        _state: Option<&mut ErasedLocalState>,
-        _previous_call_was_previous_row: bool,
+        state: Option<&mut ErasedLocalState>,
+        previous_row: bool,
     ) {
-        epf0_process_row_chunk_dispatch(self, (xpos, ypos), xsize, input_rows, output_rows);
+        // Multiple of every supported SIMD width and the eight-pixel sigma block.
+        const TILE_WIDTH: usize = 128;
+        assert_eq!(input_rows.len(), 3);
+        assert_eq!(output_rows.len(), 3);
+        if xsize == 0 {
+            return;
+        }
+        let mut fallback = Epf0Cache::default();
+        let cache = state
+            .map(|s| s.downcast_mut::<Epf0Cache>().unwrap())
+            .unwrap_or(&mut fallback);
+        let consecutive = previous_row
+            && cache.last_position == ypos.checked_sub(1).map(|y| (xpos, y))
+            && cache.last_width == xsize;
+        cache.last_position = Some((xpos, ypos));
+        cache.last_width = xsize;
+        cache
+            .tiles
+            .resize_with(xsize.div_ceil(TILE_WIDTH), Epf0TileCache::default);
+        if xsize <= TILE_WIDTH {
+            epf0_process_row_chunk_dispatch(
+                self,
+                (xpos, ypos),
+                xsize,
+                input_rows,
+                output_rows,
+                &mut cache.tiles[0],
+                consecutive,
+            );
+            return;
+        }
+        // Retain the original input border and SIMD padding in each view.
+        // Full tiles write exactly TILE_WIDTH pixels; only the last may pad.
+        for (tile, start) in (0..xsize).step_by(TILE_WIDTH).enumerate() {
+            let width = (xsize - start).min(TILE_WIDTH);
+            let input = Channels::new(
+                input_rows
+                    .row_data
+                    .iter()
+                    .map(|row| &row[start..])
+                    .collect(),
+                3,
+                7,
+            );
+            let mut output = ChannelsMut::new(
+                output_rows
+                    .row_data
+                    .iter_mut()
+                    .map(|row| &mut row[start..])
+                    .collect(),
+                3,
+                1,
+            );
+            epf0_process_row_chunk_dispatch(
+                self,
+                (xpos + start, ypos),
+                width,
+                &input,
+                &mut output,
+                &mut cache.tiles[tile],
+                consecutive,
+            );
+        }
     }
 }

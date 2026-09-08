@@ -52,7 +52,9 @@ pub(super) fn get_sigma<D: SimdDescriptor>(d: D, x: usize, row_sigma: SigmaRow<'
 fn get_sigma_from_row<D: SimdDescriptor>(d: D, x: usize, row_sigma: &[f32]) -> D::F32Vec {
     const { assert!(BLOCK_DIM == 8) }
     const { assert!(D::F32Vec::LEN <= 16) }
-    if x.is_multiple_of(BLOCK_DIM) && D::F32Vec::LEN <= BLOCK_DIM {
+    // A vector can share one sigma without starting at a block boundary.
+    // In particular, NEON vectors at offsets 0 and 4 both fit in an 8-pixel block.
+    if D::F32Vec::LEN <= BLOCK_DIM && x % BLOCK_DIM + D::F32Vec::LEN <= BLOCK_DIM {
         return D::F32Vec::splat(d, row_sigma[x / BLOCK_DIM]);
     }
     let iota = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
