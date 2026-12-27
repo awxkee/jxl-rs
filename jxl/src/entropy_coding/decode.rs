@@ -344,13 +344,30 @@ impl SymbolReader {
         br: &mut BitReader,
         cluster: usize,
     ) -> u32 {
+        self.read_cluster(histograms, br, Cluster::Index(cluster))
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_signed_huffman(
+        &mut self,
+        histograms: &Histograms,
+        br: &mut BitReader,
+        cluster: &HuffmanCluster<'_>,
+    ) -> i32 {
+        unpack_signed(self.read_cluster(histograms, br, Cluster::Huffman(cluster)))
+    }
+
+    #[inline(always)]
+    fn read_cluster(
+        &mut self,
+        histograms: &Histograms,
+        br: &mut BitReader,
+        cluster: Cluster<'_>,
+    ) -> u32 {
         match &mut self.state {
             SymbolReaderState::None => {
-                let token = match &histograms.codes {
-                    Codes::Huffman(hc) => hc.read(br, cluster),
-                    Codes::Ans(ans) => self.ans_reader.read(ans, br, cluster),
-                };
-                histograms.uint_configs[cluster].read(token, br)
+                let token = cluster.read_token(histograms, &mut self.ans_reader, br);
+                cluster.config(histograms).read(token, br)
             }
 
             SymbolReaderState::Lz77(lz77_state) => {
@@ -358,12 +375,9 @@ impl SymbolReader {
                     lz77_state.push_decoded_symbol(sym);
                     return sym;
                 }
-                let token = match &histograms.codes {
-                    Codes::Huffman(hc) => hc.read(br, cluster),
-                    Codes::Ans(ans) => self.ans_reader.read(ans, br, cluster),
-                };
+                let token = cluster.read_token(histograms, &mut self.ans_reader, br);
                 let Some(lz77_token) = token.checked_sub(lz77_state.min_symbol) else {
-                    let sym = histograms.uint_configs[cluster].read(token, br);
+                    let sym = cluster.config(histograms).read(token, br);
                     lz77_state.push_decoded_symbol(sym);
                     return sym;
                 };
@@ -659,7 +673,59 @@ impl SymbolReader {
     }
 }
 
+/// A resolved Huffman context. A pixel-dependent lookup can fetch both
+/// the code table and its integer configuration in a single step.
+#[derive(Clone, Copy)]
+pub(crate) struct HuffmanCluster<'a> {
+    table: TableView<'a>,
+    config: HybridUint,
+}
+
+// The caller fixes the variant before entering the pixel loop. Keep the
+// LZ77 window and distance decoding common to both kinds of lookup.
+#[derive(Clone, Copy)]
+enum Cluster<'a> {
+    Index(usize),
+    Huffman(&'a HuffmanCluster<'a>),
+}
+
+impl<'a> Cluster<'a> {
+    #[inline(always)]
+    fn read_token(
+        self,
+        histograms: &Histograms,
+        ans_reader: &mut AnsReader,
+        br: &mut BitReader,
+    ) -> u32 {
+        match self {
+            Self::Index(i) => match &histograms.codes {
+                Codes::Huffman(hc) => hc.read(br, i),
+                Codes::Ans(ans) => ans_reader.read(ans, br, i),
+            },
+            Self::Huffman(cluster) => cluster.table.read(br),
+        }
+    }
+
+    #[inline(always)]
+    fn config(self, histograms: &'a Histograms) -> &'a HybridUint {
+        match self {
+            Self::Index(i) => &histograms.uint_configs[i],
+            Self::Huffman(cluster) => &cluster.config,
+        }
+    }
+}
+
 impl Histograms {
+    pub(crate) fn huffman_cluster(&self, cluster: usize) -> Option<HuffmanCluster<'_>> {
+        let Codes::Huffman(codes) = &self.codes else {
+            return None;
+        };
+        Some(HuffmanCluster {
+            table: codes.table(cluster).as_view(),
+            config: self.uint_configs[cluster],
+        })
+    }
+
     pub fn decode(
         num_contexts: usize,
         br: &mut BitReader,
@@ -868,6 +934,44 @@ mod test {
         histograms_lz.lz_dist_cluster_only = false;
         histograms_lz.uint_configs = vec![uint_config];
         assert_eq!(histograms_lz.max_num_bits(), 4);
+    }
+
+    #[test]
+    fn resolved_huffman_cluster_keeps_copy_history() {
+        let config = HybridUint::new(4, 2, 0);
+        let histograms = Histograms {
+            lz77_params: Lz77Params {
+                enabled: true,
+                min_symbol: Some(16),
+                min_length: Some(3),
+            },
+            lz77_length_uint: Some(config),
+            context_map: vec![0, 0],
+            lz_dist_cluster: 0,
+            lz_dist_cluster_only: false,
+            log_alpha_size: 15,
+            uint_configs: vec![config],
+            codes: Codes::Huffman(HuffmanCodes::byte_histogram()),
+        };
+        let cluster = histograms.huffman_cluster(0).unwrap();
+        // Two literals, a three-sample copy at distance two, then a literal.
+        let bits = [8u8, 5, 16, 1, 6].map(u8::reverse_bits);
+        let mut br = BitReader::new(&bits);
+        let mut reader = SymbolReader::new(&histograms, &mut br, None, &mut Vec::new()).unwrap();
+        for (i, (value, consumed)) in [(4, 8), (-3, 16), (4, 32), (-3, 32), (4, 32), (3, 40)]
+            .into_iter()
+            .enumerate()
+        {
+            // Cross a channel boundary in the middle of the copy.
+            let sample = if i == 3 {
+                reader.read_signed_clustered_inline(&histograms, &mut br, 0)
+            } else {
+                reader.read_signed_huffman(&histograms, &mut br, &cluster)
+            };
+            assert_eq!(sample, value);
+            assert_eq!(br.total_bits_read(), consumed);
+        }
+        reader.check_final_state(&histograms, &mut br).unwrap();
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::headers::modular::GroupHeader;
 use crate::image::ImageRectMut;
 
 mod bitset_tree;
+mod gradient_grid;
 
 trait MaybeWeightedPredictor: Sized {
     fn compute_properties(
@@ -744,6 +745,13 @@ pub(super) fn run_on_specialized_tree<F: FnOnce(&mut dyn ModularChannelDecoder) 
         {
             return run(&mut grad);
         }
+    }
+
+    if used_properties == gradient_grid::PROPERTIES
+        && used_predictors == 1 << (Predictor::Gradient as usize)
+        && let Some(mut grid) = gradient_grid::GradientGrid::new(pruned_tree, &tree.histograms)
+    {
+        return run(&mut grid);
     }
 
     let single_symbol = single_symbol.map(unpack_signed);

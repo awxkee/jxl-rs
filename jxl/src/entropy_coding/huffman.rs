@@ -444,6 +444,24 @@ impl Table {
 
     #[inline(always)]
     pub fn read(&self, br: &mut BitReader) -> u32 {
+        self.as_view().read(br)
+    }
+
+    pub(super) fn as_view(&self) -> TableView<'_> {
+        TableView {
+            entries: &self.entries,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TableView<'a> {
+    entries: &'a [TableEntry],
+}
+
+impl TableView<'_> {
+    #[inline(always)]
+    pub(super) fn read(&self, br: &mut BitReader) -> u32 {
         let mut pos = br.peek(TABLE_BITS) as usize;
         let mut n_bits = self.entries[pos].bits as usize;
         if n_bits > TABLE_BITS {
