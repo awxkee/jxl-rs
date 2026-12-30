@@ -444,6 +444,27 @@ impl<R: Reader> ModularChannelDecoder for SingleGradientOnly<R> {
     }
 }
 
+struct SingleAverageAll<R> {
+    clustered_ctx: usize,
+    reader: R,
+}
+
+impl<R: Reader> ModularChannelDecoder for SingleAverageAll<R> {
+    #[inline(always)]
+    fn decode_one(
+        &mut self,
+        prediction_data: PredictionData,
+        _: (usize, usize),
+        reader: &mut SymbolReader,
+        br: &mut BitReader,
+        histograms: &Histograms,
+    ) -> i32 {
+        let pred = Predictor::AverageAll.predict_one(prediction_data, 0);
+        let dec = self.reader.read(reader, histograms, br, self.clustered_ctx);
+        dec.wrapping_add(pred as i32)
+    }
+}
+
 struct NoTreeZero {
     clustered_ctx: usize,
     single_value: Option<i32>,
@@ -695,6 +716,22 @@ pub(super) fn run_on_specialized_tree<F: FnOnce(&mut dyn ModularChannelDecoder) 
         });
     }
 
+    if let [
+        TreeNode::Leaf {
+            predictor: Predictor::AverageAll,
+            multiplier: 1,
+            offset: 0,
+            id,
+        },
+    ] = pruned_tree.as_slice()
+        && single_symbol.is_none()
+    {
+        return run(&mut SingleAverageAll {
+            clustered_ctx: *id as usize,
+            reader: ReaderGeneric,
+        });
+    }
+
     #[cfg(feature = "allow-decoding-invalid-files")]
     if legacy_gradient_property
         && used_properties == 1 << GRADIENT_PROPERTY
@@ -838,4 +875,41 @@ pub(super) fn run_on_specialized_tree<F: FnOnce(&mut dyn ModularChannelDecoder) 
 
     let wp_state = WeightedPredictorState::new(&header.wp_header, xsize, wp_scratch);
     dispatch_run!(|x| FlatTree::new(inner, x, wp_state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_average_all_uses_two_previous_rows_and_signed_residuals() {
+        // No LZ77, one simple Huffman code with symbols 0 and 1, then
+        // one bit per residual (0 followed by -1).
+        let mut br = BitReader::new(&[0x42, 0x28, 0x05]);
+        let mut scratch = Vec::new();
+        let histograms = Histograms::decode(1, &mut br, false, &mut scratch).unwrap();
+        let mut reader = SymbolReader::new(&histograms, &mut br, None, &mut scratch).unwrap();
+        let mut decoder = SingleAverageAll {
+            clustered_ctx: 0,
+            reader: ReaderGeneric,
+        };
+        assert!(decoder.needs_toptop());
+        for (x, (toptop, expected)) in [(4, 4), (20, 1)].into_iter().enumerate() {
+            let data = PredictionData {
+                left: 4,
+                top: 4,
+                topleft: 4,
+                topright: 4,
+                leftleft: 4,
+                toprightright: 4,
+                toptop,
+            };
+            assert_eq!(
+                decoder.decode_one(data, (x, 2), &mut reader, &mut br, &histograms),
+                expected
+            );
+        }
+        assert_eq!(br.total_bits_read(), 19);
+        reader.check_final_state(&histograms, &mut br).unwrap();
+    }
 }
