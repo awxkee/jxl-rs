@@ -665,6 +665,23 @@ pub(super) fn run_on_specialized_tree<F: FnOnce(&mut dyn ModularChannelDecoder) 
 
     if let [
         TreeNode::Leaf {
+            predictor,
+            multiplier: 1,
+            offset: 0,
+            id,
+        },
+    ] = pruned_tree.as_slice()
+        && matches!(predictor, Predictor::West | Predictor::Select)
+        && single_symbol.is_none()
+    {
+        return run(&mut super::channel::WestOrSelect {
+            cluster: *id as usize,
+            select: *predictor == Predictor::Select,
+        });
+    }
+
+    if let [
+        TreeNode::Leaf {
             predictor: Predictor::Gradient,
             multiplier: 1,
             offset: 0,

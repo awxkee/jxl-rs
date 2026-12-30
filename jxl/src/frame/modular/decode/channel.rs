@@ -76,6 +76,74 @@ pub(super) fn sync_scratch(
     }
 }
 
+/// A single unscaled West or Select leaf. Every residual in the channel
+/// uses one cluster, so let the existing row reader batch LZ77 copies.
+pub(super) struct WestOrSelect {
+    pub(super) cluster: usize,
+    pub(super) select: bool,
+}
+
+impl ModularChannelDecoder for WestOrSelect {
+    fn decode_one(
+        &mut self,
+        _: PredictionData,
+        _: (usize, usize),
+        _: &mut SymbolReader,
+        _: &mut BitReader,
+        _: &Histograms,
+    ) -> i32 {
+        unreachable!()
+    }
+
+    #[inline(never)]
+    fn decode_row(
+        &mut self,
+        buffers: &mut [&mut ModularChannel],
+        chan: usize,
+        histograms: &Histograms,
+        reader: &mut SymbolReader,
+        br: &mut BitReader,
+        y: usize,
+        xsize: usize,
+        mut scratch: Option<&mut [Vec<i32>; 3]>,
+    ) {
+        rows!(row, top, _top2, buffers[chan], y, scratch, xsize);
+        reader.read_signed_clustered_row(histograms, br, self.cluster, row);
+
+        self.reconstruct(row, top, y);
+        sync_scratch(buffers[chan], y, scratch);
+    }
+}
+
+impl WestOrSelect {
+    #[inline(always)]
+    fn reconstruct(&self, row: &mut [i32], top: &[i32], y: usize) {
+        use crate::frame::modular::Predictor;
+        // West at x=0 is North. On the first row both predictors use West.
+        let mut left = if y == 0 { 0 } else { top[0] };
+        if self.select && y != 0 {
+            let mut topleft = left;
+            for (r, &top) in row.iter_mut().zip(top) {
+                let data = PredictionData {
+                    left,
+                    top,
+                    topleft,
+                    ..Default::default()
+                };
+                let guess = Predictor::Select.predict_one(data, 0) as i32;
+                left = guess.wrapping_add(*r);
+                *r = left;
+                topleft = top;
+            }
+        } else {
+            for r in row {
+                left = left.wrapping_add(*r);
+                *r = left;
+            }
+        }
+    }
+}
+
 pub(super) trait ModularChannelDecoder {
     #[inline(always)]
     fn needs_toptop(&self) -> bool {
@@ -381,4 +449,36 @@ pub(super) fn decode_modular_channel(
         },
     )?;
     br.check_for_error()
+}
+
+#[cfg(test)]
+mod west_select_tests {
+    use super::*;
+    use crate::frame::modular::Predictor;
+
+    #[test]
+    fn single_leaf_rows_match_pixel_predictors() {
+        for predictor in [Predictor::West, Predictor::Select] {
+            let decoder = WestOrSelect {
+                cluster: 0,
+                select: predictor == Predictor::Select,
+            };
+            let top = [i32::MIN, -1, 0, i32::MAX, 4, 4, 3, -4, 0];
+            let residuals = [i32::MAX, 42, i32::MIN, -1, 4, 7, 7, -20, -9];
+            for width in 1..=top.len() {
+                for y in 0..=1 {
+                    let mut row = residuals;
+                    let mut reference = residuals;
+                    let north = if y == 0 { &[][..] } else { &top[..width] };
+                    decoder.reconstruct(&mut row[..width], north, y);
+                    for x in 0..width {
+                        let pd = PredictionData::get_rows(&reference[..width], north, north, x, y);
+                        reference[x] =
+                            reference[x].wrapping_add(predictor.predict_one(pd, 0) as i32);
+                    }
+                    assert_eq!(row, reference);
+                }
+            }
+        }
+    }
 }
